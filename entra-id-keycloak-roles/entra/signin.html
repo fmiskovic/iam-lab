@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in (Entra ID stand-in)</title>
+  <style>
+    body { font: 16px/1.5 system-ui, sans-serif; max-width: 26rem; margin: 4rem auto; padding: 0 1rem; color: #1b1b1b; background: #fff; }
+    button { display: block; width: 100%; margin: .5rem 0; padding: .6rem; font: inherit; cursor: pointer; }
+    p { color: #555; }
+  </style>
+</head>
+<body>
+  <h1>Sign in</h1>
+  <p>Lab stand-in for Microsoft Entra ID. Pick a user; there is no password.</p>
+  <form method="post">
+    {{range $name, $value := .Params}}<input type="hidden" name="{{$name}}" value="{{$value}}">
+    {{end}}
+    {{range .Users}}<button name="username" value="{{.}}">{{.}}</button>
+    {{end}}
+  </form>
+</body>
+</html>
