@@ -1,0 +1,186 @@
+# Lab for https://iamfilip.dev/posts/keycloak-passkeys/
+#
+#   docker compose up -d --build --wait      # build and start Keycloak, two proxies and two browsers
+#   docker compose run --rm terraform        # provision the passkeys realm
+#   docker compose run --rm scenarios        # sign in from the store and from the internet
+#   docker compose --profile tools down -v   # remove everything, including Terraform state
+#
+# One hostname, two paths, like split-horizon DNS: in the store network sso.lab resolves to
+# proxy-store, in the internet network to proxy-internet. Both forward to the same Keycloak,
+# so the issuer and the passkeys' relying party ID are the same on both paths.
+services:
+  # A lab CA and a certificate for sso.lab, in the certs volume.
+  certs:
+    image: alpine:3.23.2
+    command: ["/bin/sh", "/certs.sh"]
+    volumes:
+      - ./certs.sh:/certs.sh:ro
+      - certs:/certs
+
+  keycloak:
+    build: ./keycloak
+    command:
+      - start-dev
+      # Fixed: the same issuer and the same relying party ID on both paths.
+      - --hostname=https://sso.lab
+      # Read X-Forwarded-* (client address, scheme, host), but only from the two proxies.
+      # Keycloak's port 8080 isn't published: only the backend network reaches it.
+      - --proxy-headers=xforwarded
+      - --proxy-trusted-addresses=10.20.0.10,10.20.0.11
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_HEALTH_ENABLED: "true"
+      # The network condition logs its verdict for every login, WebAuthn logs why it rejects one.
+      KC_LOG_LEVEL: INFO,dev.iamfilip.lab:debug,org.keycloak.authentication.authenticators.browser.WebAuthnAuthenticator:debug
+    networks:
+      - backend
+    healthcheck:
+      # The image has no curl; bash's /dev/tcp is enough to ask the management port.
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9000 &&
+          printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+          head -n1 <&3 | grep -q ' 200 '
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 15s
+
+  proxy-store:
+    image: nginx:1.30.0-alpine
+    volumes:
+      - ./proxy/store.conf:/etc/nginx/conf.d/default.conf:ro
+      - certs:/certs:ro
+    networks:
+      store:
+        aliases: [sso.lab]
+      backend:
+        ipv4_address: 10.20.0.10
+    depends_on: &proxy-depends-on
+      certs:
+        condition: service_completed_successfully
+      keycloak:
+        condition: service_started
+
+  proxy-internet:
+    image: nginx:1.30.0-alpine
+    volumes:
+      - ./proxy/internet.conf:/etc/nginx/conf.d/default.conf:ro
+      - certs:/certs:ro
+    networks:
+      internet:
+        aliases: [sso.lab]
+      backend:
+        ipv4_address: 10.20.0.11
+    depends_on: *proxy-depends-on
+
+  # The two browsers. scenarios.mjs drives them over the control network.
+  browser-store:
+    build: ./browser
+    command: ["node", "server.mjs"]
+    environment:
+      NETWORK: store
+    volumes:
+      - certs:/certs:ro
+    networks:
+      - store
+      - control
+    depends_on: &browser-depends-on
+      certs:
+        condition: service_completed_successfully
+    healthcheck: &browser-healthcheck
+      test: ["CMD", "node", "-e", "require('net').connect(3000, '127.0.0.1').on('connect', () => process.exit(0)).on('error', () => process.exit(1))"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  browser-internet:
+    build: ./browser
+    command: ["node", "server.mjs"]
+    environment:
+      NETWORK: internet
+    volumes:
+      - certs:/certs:ro
+    networks:
+      - internet
+      - control
+    depends_on: *browser-depends-on
+    healthcheck: *browser-healthcheck
+
+  terraform:
+    image: hashicorp/terraform:1.17.2
+    profiles: ["tools"]
+    depends_on:
+      keycloak:
+        condition: service_healthy
+    working_dir: /workspace
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        terraform init -input=false -lockfile=readonly -backend-config=path=/state/terraform.tfstate &&
+        terraform apply -input=false -auto-approve
+    environment:
+      TF_DATA_DIR: /state/.terraform
+      TF_VAR_keycloak_url: http://keycloak:8080
+    volumes:
+      # Read-only: provider cache and state go to the volume, nothing is written into your checkout.
+      - ./terraform:/workspace:ro
+      - terraform-state:/state
+    networks:
+      - backend
+
+  scenarios:
+    build: ./browser
+    # "up --build" skips services in a profile, so build this one at every run (cached, quick).
+    pull_policy: build
+    profiles: ["tools"]
+    command: ["node", "scenarios.mjs"]
+    environment:
+      STORE_BROWSER: ws://browser-store:3000/chromium
+      INTERNET_BROWSER: ws://browser-internet:3000/chromium
+      # The admin API, inside the Docker network. Browsers never use this address.
+      KEYCLOAK_ADMIN_URL: http://keycloak:8080
+    networks:
+      - control
+      - backend
+    depends_on:
+      keycloak:
+        condition: service_healthy
+      browser-store:
+        condition: service_healthy
+      browser-internet:
+        condition: service_healthy
+      proxy-store:
+        condition: service_started
+      proxy-internet:
+        condition: service_started
+
+networks:
+  # The store network. 10.10.0.x addresses show up in Keycloak's events as "inside".
+  store:
+    ipam:
+      config:
+        - subnet: 10.10.0.0/24
+  # The internet. 203.0.113.0/24 is a documentation range (RFC 5737), used here so that
+  # addresses from "outside" are easy to tell apart in Keycloak's events.
+  internet:
+    ipam:
+      config:
+        - subnet: 203.0.113.0/24
+  # Proxies to Keycloak, plus Terraform and the scenario runner for the admin API. The proxies
+  # have fixed addresses (.10, .11) that Keycloak trusts; everything else gets one from .128 up.
+  backend:
+    ipam:
+      config:
+        - subnet: 10.20.0.0/24
+          ip_range: 10.20.0.128/25
+  # The scenario runner to the two browsers.
+  control: {}
+
+volumes:
+  certs:
+  terraform-state:

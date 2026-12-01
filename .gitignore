@@ -10,3 +10,7 @@ override.tf.json
 *_override.tf.json
 
 .DS_Store
+
+# Build output, if you run the unit tests outside Docker
+node_modules/
+target/
